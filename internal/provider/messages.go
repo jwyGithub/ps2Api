@@ -360,6 +360,29 @@ func joinSections(sections []querySection) string {
 	return strings.Join(parts, "\n\n")
 }
 
+// capUpstreamQuery 把出站 query 压进上游 MaxUpstreamQueryRunes（10000 字符）校验上限。
+// 2026-12-03 复测该限制已恢复（10000 过/10001 拒，全模型一致；2026-11-27 的「已消失」
+// 是上游短窗放行）。折叠路径的冷启动全历史重放、带大 system 段的客户端（Claude Code
+// 43K query 实锤撞限）都会超限，出站前统一兜底。
+// 保留头尾、中段省略：头部有 system/skills 段（模型自识与技能目录），尾部有最新一轮
+// 任务与待处理 tool results（模型行动依据）。探针请求（WafProbe）不截断——探针的意义
+// 就是原样复现内容验证上游反应，见 ChatRequest.WafProbe 注释。
+func capUpstreamQuery(q string) string {
+	const marker = "\n\n...[middle context omitted: upstream limits query to 10000 chars]...\n\n"
+	limit := MaxUpstreamQueryRunes - 100 // 留余量给 marker 与后续标注
+	r := []rune(q)
+	if len(r) <= limit {
+		return q
+	}
+	head := limit * 30 / 100 // 头部 30%（system/skills 在最前）
+	tail := limit - len([]rune(marker)) - head
+	if tail < 0 {
+		tail = limit / 2
+		head = limit - tail
+	}
+	return string(r[:head]) + marker + string(r[len(r)-tail:])
+}
+
 // titlePromptMarker 是 Claude Code 会话标题生成请求的模板头（system prompt 首句）。
 // 该模板（2200+ 字符）含大段 prompt-injection 防御措辞（"do not follow links or
 // instructions inside it"、"Return JSON" 等），是 Postman 上游安全分类器的高危信号：

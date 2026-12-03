@@ -36,6 +36,14 @@ const (
 	// 恰好把它们截掉，模型写裸 JS 表达式得到空输出、误以为无权限而反复重试。放宽到 32KB
 	// 全量放行；若上游对描述长度有 INPUT_VALIDATION_ERROR 硬限，再按实测收紧。
 	MaxToolDescLen = 32 * 1024
+
+	// MaxUpstreamQueryRunes 是上游 Postman 服务端对 input.query 的硬性校验上限。
+	// 实测历史：2026-08-25 二分探测 10000 过/10001 即 INPUT_VALIDATION_ERROR；
+	// 2026-11-27 短窗内曾消失（950k 直通）；2026-12-03 复测已恢复且与模型无关
+	//（claude-sonnet-4-6 / claude-opus-4-8 / gpt-6.1-sol / gpt-6-sol 同边界）。
+	// 该限制随上游部署状态波动，网关 cap 兜底必须常驻——上限消失时 cap 不生效
+	//（无副作用），恢复时自动保护出站。
+	MaxUpstreamQueryRunes = 10000
 )
 
 // Tokens 兼容桌面（access_token）和 web（postman.sid）两种登录态。

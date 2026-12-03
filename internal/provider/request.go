@@ -39,9 +39,13 @@ func (p *Provider) buildBody(req *ChatRequest, tokens *Tokens, postmanModel stri
 	// 出站 query 统一过 WAF 中和（覆盖 tool-tail/折叠历史/普通 query 三条路径）：
 	// 前端源码里的 HTML/JS 标记确定性触发 Cloudflare 403，在特征内插零宽空格破坏形态。
 	// 探针请求（req.WafProbe）跳过：见 ChatRequest.WafProbe 注释。
-	// 历史：此处曾有 capUpstreamQuery 兜底截断（上游 10000 rune query 上限），该上限
-	// 2026-11-27 实测已消失（950k 直通），cap 链已整体拆除。
+	// 上游 10000 rune query 硬限兜底：2026-12-03 复测已恢复（10000 过/10001 拒，全模型
+	// 一致；11-27 的「消失」是短窗放行）。折叠全历史重放与大 system 段客户端都会超限，
+	// 探针请求跳过（必须逐字复现）。cap 在限消失时不生效（无副作用），恢复时自动保护。
 	upstreamQuery := split.Query
+	if !req.WafProbe {
+		upstreamQuery = capUpstreamQuery(upstreamQuery)
+	}
 	// Claude Code 标题生成模板是上游安全分类器的高危信号（2026-10-08 线上定位：
 	// 同账号同 session 内容，裸发成功、套模板必 flag）。先压缩为无害等价指令再中和。
 	upstreamQuery = neutralizeTitlePrompt(upstreamQuery)
