@@ -2,13 +2,13 @@ package provider
 
 // 上游 input.query 长度硬上限的真实探测（桌面端 vs web 端）。
 //
-// 背景：MaxUpstreamQueryRunes=10000 是 2026-08-25 在 web 端二分实测出来的
-// （10000 过、10001 即 INPUT_VALIDATION_ERROR）。本实验验证桌面端上游
-// （workspace_localmode_v12）是否存在同样的 10000 rune 限制、边界在哪。
+// 背景：上游曾有 10000 rune query 硬限（2026-08-25 web 端二分实测：10000 过、
+// 10001 即 INPUT_VALIDATION_ERROR）。2026-11-27 实测该限制已消失（950k 直通），
+// 网关侧 cap 已拆除。本实验保留用于复测：若上游恢复限制（返回
+// INPUT_VALIDATION_ERROR），据此重新引入出站截断。
 //
-// 关键：必须用 WafProbe:true 出站——它同时旁路 capUpstreamQuery 截断（否则
-// 网关自己先把 query 截到 9900 rune，永远到不了上游、测不出上游真实上限）
-// 与 WAF 中和（纯文本 padding 不含特征，无需中和，且中和会改 rune 数）。
+// 关键：必须用 WafProbe:true 出站——它旁路 WAF 中和（纯文本 padding 不含特征，
+// 无需中和，且中和会改 rune 数），query 原样出站测上游真实上限。
 //
 // 会真实消耗额度、打到线上。默认跳过，PROBE_LIMIT=1 才运行：
 //
@@ -110,7 +110,7 @@ func TestProbeUpstreamQueryLimit(t *testing.T) {
 	}
 
 	t.Logf("账号=%s  模型=%s  梯度(rune)=%v", acc.Email, model, sizes)
-	t.Logf("网关本地 cap=%d rune（WafProbe 已旁路截断，原样出站测上游真实上限）", MaxUpstreamQueryRunes)
+	t.Logf("网关本地无 cap（原样出站测上游真实上限）")
 
 	type row struct {
 		runes  int
@@ -162,6 +162,6 @@ func TestProbeUpstreamQueryLimit(t *testing.T) {
 		t.Logf("rune=%-6d -> %-22s %.100s", r.runes, r.label, r.errTxt)
 	}
 	t.Logf("最大通过 rune=%d  最小被拒 rune=%d（0=该类未出现）", maxOK, minReject)
-	t.Logf("解读：若「≤10000 通过、>10000 被 request_rejected(INPUT_VALIDATION_ERROR)」，")
-	t.Logf("      则桌面端与 web 端同为 10000 rune 硬限；若超大长度仍全部通过，则桌面端无此限制（或更高）。")
+	t.Logf("解读：若大长度被 request_rejected(INPUT_VALIDATION_ERROR)，说明上游恢复了长度限制，")
+	t.Logf("      须重新引入出站截断；若超大长度仍全部通过，则维持无 cap。")
 }

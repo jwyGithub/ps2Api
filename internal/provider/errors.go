@@ -206,10 +206,7 @@ func cloudflareRejectionDetail(status int, headers http.Header, respBody, outbou
 	reqBodyBytes := len(outboundBody)
 	var lines []string
 	lines = append(lines, fmt.Sprintf("HTTP 状态: %d", status))
-	lines = append(lines, fmt.Sprintf("出站请求体: %d 字节 (软告警阈值 %d 字节)", reqBodyBytes, MaxRequestBodyWarnBytes))
-	if reqBodyBytes > MaxRequestBodyWarnBytes {
-		lines = append(lines, "提示: 请求体超过软告警阈值，超大 payload 可能是触发 Cloudflare WAF 403 的加重因素之一（并非唯一诱因，需结合下方体积分布判断相关性）")
-	}
+	lines = append(lines, fmt.Sprintf("出站请求体: %d 字节", reqBodyBytes))
 	if sig := wafSignatureSummary(outboundBody); sig != "" {
 		lines = append(lines, sig)
 	}

@@ -36,69 +36,6 @@ const (
 	// 恰好把它们截掉，模型写裸 JS 表达式得到空输出、误以为无权限而反复重试。放宽到 32KB
 	// 全量放行；若上游对描述长度有 INPUT_VALIDATION_ERROR 硬限，再按实测收紧。
 	MaxToolDescLen = 32 * 1024
-
-	// MaxUpstreamQueryRunes 是上游 Postman 服务端对 input.query 的硬性校验上限。
-	// 2026-08-25 二分探测实测：10000 字符通过、10001 字符即被 INPUT_VALIDATION_ERROR
-	// （"Invalid input query. If you have a large file, try importing it..."）拒收；
-	// 9000 个中文字符（26994 字节）可通过，证明按字符数（rune）而非字节数计。
-	MaxUpstreamQueryRunes = 10000
-
-	// MaxToolResponseContentLen 是 TOOL_RESPONSE 续期时单条 toolResponses[].content 的上限。
-	// 该字段此前不设限，续期时容易把出站 body 顶过 ~80KB 的 Cloudflare WAF 信封而触发 403
-	// （精确解释了「只有带工具续期才 403、单条新消息不 403」的现象）。原生客户端本身也会裁剪
-	// tool result，这里对齐该行为，保留头尾、中段截断。
-	MaxToolResponseContentLen = 16 * 1024
-
-	// FoldedToolResultTotalBudgetRunes 是「换号/冷启动 → conversationId=null」时，把历史工具
-	// 结果折叠进单条 USER_QUERY 所能占用的 rune 总预算，由本次请求里参与折叠的全部 tool result
-	// 「共享」。此前该路径对历史 tool result 一律写 [Previous tool result omitted]，换号后模型
-	// 完全看不到已消费的工具输出，降级损失大；改为带上截断后的历史工具结果以减少降级损失。
-	// 单条上限不再固定，而由 foldedToolResultBudget 按当前 tool result 条数「动态分摊」这份总
-	// 预算——轮数少时每条配额大（尽量完整保留），多时自动收紧、公平分摊，避免固定上限在短会话
-	// 下平白截断、在长会话下又整体超预算。取 6000：capUpstreamQuery 在 10000 上限里给中段折叠
-	// 留的空间约为 10000 − 头部(30%≈3000) − 最新一轮尾部 ≈ 6000~7000，取其下沿留足余量。
-	// 整段最终仍由出站前的 capUpstreamQuery 兜底到 MaxUpstreamQueryRunes 以内（≈30KB，远低于
-	// Cloudflare WAF 80KB 信封，故不引入 403 风险）。
-	FoldedToolResultTotalBudgetRunes = 6000
-
-	// MinFoldedToolResultRunes 是动态分摊时单条历史 tool result 的 rune 下限：即便一次请求里
-	// tool result 极多、按总预算均分后每条不足此值，也至少保留这么多（保头保尾、中段省略），
-	// 保证再长的会话每条结果也留得下关键的命令/报错头尾，而不是被压到不可读。
-	MinFoldedToolResultRunes = 500
-
-	// 以下三个预算服务于「降级重放折叠」路径（splitMessages 的 conversationId=null 分支）。
-	// 2026-09-10 线上事故：会话粘性断裂后每轮全历史重放，42K 的 system 消息折叠时不设预算
-	// 全量渲染，独占 capUpstreamQuery 的头部 30%，原始任务被推进「中段省略」区——模型只看到
-	// 系统提示开头与最近的 tool results，回复「没有收到实际任务请求」后结束。修复契约：
-	// 折叠路径逐段设预算 + 原始任务后置渲染（紧贴最新一轮，永远落在 cap 的尾部保留区）。
-	// 不变量：任务(≤FoldedTextMsgBudgetRunes) + tail 块(≤FoldedTailToolResultRunes) + 指令
-	// ≈ 6150 < cap 尾部窗口 ≈ 6800，任务永远存活。
-	//
-	// FoldedSystemBudgetRunes 限制折叠路径里单条 system 消息的渲染长度（保头保尾、中段省略）。
-	// skills 清单（foldedSystemParts 识别压缩）不占这个预算：清单是模型调用 skills 的唯一依据，
-	// 用独立上限（见 FoldedSkillListRunes）——2000 预算装不下真实 Claude Code 会话 89 条 ~28K
-	// 字符的清单（2026-09-17 线上：经网关的模型从不调用 skills，直连正常，根因即此）。
-	FoldedSystemBudgetRunes = 2000
-	// FoldedSkillListRunes 是折叠路径里 skills 清单压缩后的独立预算：每条压成
-	// "- name: 描述首句(≤80 rune)"，条目数不定，总量兜底。预算内装不下的尾部条目
-	// 降级为「- name」（名字即 Skill 工具的调用参数，模型至少知道存在哪些 skill），
-	// 名字也放不下才丢弃。4000 对齐 capUpstreamQuery 头部 30% 保留区（3000 rune）外的
-	// 富余：skills 段恒置 query 最前（见 splitMessagesSeed），2800 时 ~115 条清单大量
-	// 降级名字-only，模型只知名字不知何时调用；调大后优先保住带描述形态。预算超头部
-	// 窗口的部分由中段省略兜底——头部 30%（3000 rune）保证最前面的条目必活。
-	FoldedSkillListRunes = 4000
-	// FoldedTextMsgBudgetRunes 限制折叠路径里单条历史 user/assistant 文本消息的渲染长度，
-	// 也是「原始任务」后置渲染时的长度上限。
-	FoldedTextMsgBudgetRunes = 2000
-	// FoldedTailToolResultRunes 限制重放模式下待处理 tool-tail（query 本体）的长度：单条巨型
-	// 工具结果若不截断会把尾部保留区整个吃掉，把刚后置渲染的任务再次挤进省略区。
-	// 仅作用于重放折叠路径；命中已有会话时 tool-tail 仍不截断（服务端上下文在 Postman 侧）。
-	FoldedTailToolResultRunes = 4000
-
-	// MaxRequestBodyWarnBytes 是出站请求体的软阈值。超过此值时在排查上下文中标注，
-	// 因为过大的 body 更容易触发 Postman 网关侧的 Cloudflare WAF（返回 403 HTML）。
-	// 仅标注、不阻断，避免误伤合法的大请求。
-	MaxRequestBodyWarnBytes = 80 * 1024
 )
 
 // Tokens 兼容桌面（access_token）和 web（postman.sid）两种登录态。
@@ -147,10 +84,9 @@ type ChatRequest struct {
 	EgressAttempt int `json:"-"`
 	// OutputConfig 是客户端发来的 output_config 字段(JSON 原文)，由 HTTP handler 注入，只进请求日志。
 	OutputConfig map[string]interface{} `json:"output_config"`
-	// WafProbe 标记本请求来自面板「WAF 检测」的在线探针：出站 query 跳过 WAF 中和
-	// 与 capUpstreamQuery 截断。探针的存在意义是原样复现可疑内容验证是否触发
-	// Cloudflare 拦截——中和会掐灭已知特征（叶子轮假阴性），截断会破坏二分切片的
-	// 等长 padding（方法论：唯一变量是内容形状，不是长度）。
+	// WafProbe 标记本请求来自面板「WAF 检测」的在线探针：出站 query 跳过 WAF 中和。
+	// 探针的存在意义是原样复现可疑内容验证是否触发 Cloudflare 拦截——中和会掐灭
+	// 已知特征（叶子轮假阴性）。
 	WafProbe bool `json:"-"`
 	// Skills 是要注入出站体的技能清单（12.36.2 逆向，2026-11-11）。两个通道：
 	//   - 顶层 availableSkills[]：{name,description,origin,source}，模型可见目录，
@@ -168,6 +104,13 @@ type ChatRequest struct {
 	// 替换为一段摘要指令，让上游模型复述任务状态后在服务端建立带完整历史的会话。
 	// 由 streamInternal 的补种逻辑注入，客户端不可见（json:"-"）。
 	ContextSeed bool `json:"-"`
+	// VisionPassthrough 标记本请求带图片、走两阶段带图对话（presign 上传 +
+	// TOOL_RESPONSE attachments 透传，见 imagechat.go）。由 HTTP 层检测到图片块时
+	// 置位并剥图；provider invoke 分流到 VisionChat。客户端不可见（json:"-"）。
+	VisionPassthrough bool `json:"-"`
+	// VisionAttachmentsCache 是 HTTP 层预提取的图片（提取一次，避免重试时重复拉 URL）。
+	// 仅在 VisionPassthrough=true 时非空，客户端不可见（json:"-"）。
+	VisionImages []VisionImage `json:"-"`
 }
 
 // UpstreamSkill 是出站 skills 注入的单条技能（12.36.2 逆向形态）。

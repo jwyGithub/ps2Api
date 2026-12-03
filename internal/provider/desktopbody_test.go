@@ -125,11 +125,11 @@ func TestCloudflareRejectionDetail(t *testing.T) {
 	h := http.Header{"Server": {"cloudflare"}, "Content-Type": {"text/html"}}
 	h.Set("Cf-Ray", "8b2c1d3e4f5a6b7c-SJC")
 	body := "<!doctype html><html><head><title>Attention Required! | Cloudflare</title></head><body>blocked</body></html>"
-	// 出站体超软阈值以触发体积提示行；纯后端代码 → 签名计数给出「未检出」结论。
+	// 纯后端代码 → 签名计数给出「未检出」结论。
 	outbound := strings.Repeat("func main() { fmt.Println(`hi`) } ", 3000)
 	detail := cloudflareRejectionDetail(http.StatusForbidden, h, body, outbound)
 
-	for _, want := range []string{"HTTP 状态: 403", "8b2c1d3e4f5a6b7c-SJC", "Attention Required", "触发 Cloudflare WAF", "未检出已知内容签名"} {
+	for _, want := range []string{"HTTP 状态: 403", "出站请求体: 102000 字节", "8b2c1d3e4f5a6b7c-SJC", "Attention Required", "未检出已知内容签名"} {
 		if !strings.Contains(detail, want) {
 			t.Fatalf("rejection detail missing %q\ngot: %s", want, detail)
 		}

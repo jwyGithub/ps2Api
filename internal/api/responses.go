@@ -72,16 +72,25 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
 		openAIError(w, 400, "model is required", "invalid_request_error")
 		return
 	}
-	// 必须扫原始 rr.Input：responsesToOpenAI 走 extractResponsesText 只取 .text 字段，
-	// input_image / input_file 在转换那一步就被丢掉了，转成 ChatMessage 之后查不到。
-	if s.Vision.Enabled() {
-		if resolved, changed, err := s.Vision.ResolveMedia(r.Context(), rr.Input); err != nil {
-			provider.Trace(r.Context(), "client.vision_failed", map[string]interface{}{"error": err.Error()})
-			openAIError(w, 400, "图片识别失败: "+err.Error(), "invalid_request_error")
+	// 图片直通必须在转 ChatMessage 之前处理：responsesToOpenAI 走 extractResponsesText
+	// 只取 .text 字段，input_image 在转换那一步就被丢掉。这里扫原始 rr.Input，发现
+	// input_image 就把该 item 换成 [image attached] 占位文本并预提取图片。
+	var visionFlagged bool
+	var visionImages []provider.VisionImage
+	if images, cleanedInput, ok := provider.ExtractVisionImagesFromJSON(rr.Input); len(images) > 0 || !ok {
+		if !ok {
+			provider.Trace(r.Context(), "client.unsupported_media", map[string]interface{}{"kind": "image"})
+			openAIError(w, 400, "图片内容无法读取（base64 解码失败或 URL 不可达）", "invalid_request_error")
 			return
-		} else if changed {
-			rr.Input = resolved
 		}
+		if len(images) > provider.MaxImagesPerRequest {
+			openAIError(w, 400, provider.ImageLimitMessage(), "invalid_request_error")
+			return
+		}
+		rr.Input = cleanedInput
+		// 转换层产出剥离图片后的 ChatRequest：置 passthrough flag，携带预提取图片。
+		visionFlagged = true
+		visionImages = images
 	}
 	if kind, ok := provider.UnsupportedMediaInJSON(rr.Input); ok {
 		provider.Trace(r.Context(), "client.unsupported_media", map[string]interface{}{"kind": kind})
@@ -89,6 +98,11 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req, customNames := responsesToOpenAI(rr)
+	if visionFlagged {
+		// input 里发现的图片（已替换为占位文本）→ passthrough flag + 预提取图片。
+		req.VisionPassthrough = true
+		req.VisionImages = visionImages
+	}
 	req.Endpoint = "openai"
 	req.ClientPath = r.URL.Path
 	req.ClientBody = string(raw)

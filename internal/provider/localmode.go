@@ -59,7 +59,7 @@ type nativeToolResponse struct {
 // tailToolCallsUntracked 判断待处理的 tool-tail 是否全部是「签发时无 groupID」的调用
 // （thirdParty/proxy-tools 模式，服务端不跟踪 pending 状态）。这类调用无法走 TOOL_RESPONSE，
 // 但 USER_QUERY 续用原会话是安全的——服务端没有挂起待响应的工具调用，续用可让上下文在
-// 服务端累积，避免每轮冷启动全历史折叠（10000 rune 上限下早期工具结果必然滚出窗口）。
+// 服务端累积，避免每轮冷启动全历史折叠重放。
 // 返回 false 的情形（native 调用、或重启后注册表丢失的未知调用）维持旧的清空重放行为。
 func (p *Provider) tailToolCallsUntracked(accountID int64, messages []ChatMessage) bool {
 	toolIdx := toolTailIndex(messages)
@@ -129,15 +129,6 @@ func (p *Provider) nativeToolResponse(accountID int64, messages []ChatMessage) (
 		if !json.Valid([]byte(payload)) {
 			encoded, _ := json.Marshal(map[string]string{"status": status, "message": payload})
 			payload = string(encoded)
-		}
-		// 给 content 上限，避免续期时把出站 body 顶过 Cloudflare WAF 信封（触发 403）。
-		// 保留头尾、中段截断,并修正可能被切断的 UTF-8。
-		if len(payload) > MaxToolResponseContentLen {
-			head := 512
-			tail := MaxToolResponseContentLen - head - 32
-			payload = strings.ToValidUTF8(payload[:head], "") +
-				"\n...[tool result truncated]...\n" +
-				strings.ToValidUTF8(payload[len(payload)-tail:], "")
 		}
 		entry := map[string]interface{}{
 			"toolCallId":          toolCallID,

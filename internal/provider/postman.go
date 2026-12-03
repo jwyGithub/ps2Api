@@ -55,6 +55,9 @@ func (p *Provider) GetTokens(acc *store.Account) (*Tokens, error) {
 
 // Chat 非流式调用。
 func (p *Provider) Chat(ctx context.Context, acc *store.Account, req *ChatRequest) *Result {
+	if req.VisionPassthrough {
+		return p.VisionChat(ctx, acc, req, func(Delta) error { return nil })
+	}
 	res := &Result{}
 	defer func() { Trace(ctx, "provider.result", res) }()
 	postmanModel, ok := ResolvePostmanModel(req.Model)
@@ -111,6 +114,9 @@ func (p *Provider) Chat(ctx context.Context, acc *store.Account, req *ChatReques
 
 // StreamChat 流式调用：上游每个增量通过 emit 回调吐给调用方。
 func (p *Provider) StreamChat(ctx context.Context, acc *store.Account, req *ChatRequest, emit EmitFunc) *Result {
+	if req.VisionPassthrough {
+		return p.VisionChat(ctx, acc, req, emit)
+	}
 	res := &Result{}
 	defer func() { Trace(ctx, "provider.result", res) }()
 	// 后注册 → LIFO 先于上面的 Trace 执行，确保写 trace 前补齐 completion 估算。

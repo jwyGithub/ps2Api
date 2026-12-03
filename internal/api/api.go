@@ -31,7 +31,6 @@ import (
 type Server struct {
 	Store  *store.Store
 	Router *router.Router
-	Vision *provider.MediaResolver
 	// probe 是「WAF 检测」在线探针的 job 管理器（内存态、单飞，见 waf_probe.go）。
 	probe probeManager
 	// slots 是每 API Key 的进程内并发计数器（见 apikeys.go），traceChat 里 acquire/release。
@@ -43,7 +42,7 @@ type Server struct {
 }
 
 func New(s *store.Store) *Server {
-	srv := &Server{Store: s, Router: router.New(s), Vision: provider.NewMediaResolver(s)}
+	srv := &Server{Store: s, Router: router.New(s)}
 	// 在线探针发送器：经共享 Provider 直发（出口配置与业务流量一致；绕过 router，
 	// 不占重试预算、不触发账号冷却、不写 request_logs）。测试覆写 newSender 注入假实现。
 	srv.probe.newSender = func(acc *store.Account, model string) probeSender {

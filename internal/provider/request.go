@@ -13,9 +13,9 @@ func (p *Provider) buildBody(req *ChatRequest, tokens *Tokens, postmanModel stri
 	convID := p.LookupConversation(accountID, req.Messages)
 	// tool-tail 且无 native 响应时，仅当待处理调用「已知无 groupID」（thirdParty/proxy-tools
 	// 模式，服务端不跟踪 pending）才续用 conversationId（2026-09-15 改）：每轮清空导致冷启动
-	// 全历史折叠重放，10000 rune 上限下早期工具结果滚出窗口，模型反复重读重搜同一文件。
-	// 续用后 query 只带最新 tool result（splitMessages 的 hasConv 分支），其余上下文由服务端
-	// 会话累积。native 流程（有真实 groupID）不受影响；重启丢注册表的未知调用维持清空重放。
+	// 全历史折叠重放，模型反复重读重搜同一文件。续用后 query 只带最新 tool result
+	// （splitMessages 的 hasConv 分支），其余上下文由服务端会话累积。native 流程（有真实
+	// groupID）不受影响；重启丢注册表的未知调用维持清空重放。
 	if useNativeResponse {
 		convID = nativeResponse.conversationID
 	} else if toolTail(req.Messages) && !p.tailToolCallsUntracked(accountID, req.Messages) {
@@ -38,12 +38,9 @@ func (p *Provider) buildBody(req *ChatRequest, tokens *Tokens, postmanModel stri
 
 	// 出站 query 统一过 WAF 中和（覆盖 tool-tail/折叠历史/普通 query 三条路径）：
 	// 前端源码里的 HTML/JS 标记确定性触发 Cloudflare 403，在特征内插零宽空格破坏形态。
-	// 先中和再 cap，保证中和后的长度仍受 10000 rune 上限约束。
-	// 探针请求（req.WafProbe）两条都跳过：见 ChatRequest.WafProbe 注释。
-	// 折叠路径的权重丢弃已在 splitMessagesSeed 内完成（capUpstreamQuerySections）；
-	// 此处 capUpstreamQuery 是「先中和再 cap」链路的最终安全网——wafNeutralize 会按
-	// 特征插入零宽空格令 rune 数回涨，贴近上限的折叠产物中和后可能越过 10000，由它
-	// 兜底截断（并非无条件直通）；对增量（hasConv）路径它则是唯一的 cap 点。
+	// 探针请求（req.WafProbe）跳过：见 ChatRequest.WafProbe 注释。
+	// 历史：此处曾有 capUpstreamQuery 兜底截断（上游 10000 rune query 上限），该上限
+	// 2026-11-27 实测已消失（950k 直通），cap 链已整体拆除。
 	upstreamQuery := split.Query
 	// Claude Code 标题生成模板是上游安全分类器的高危信号（2026-10-08 线上定位：
 	// 同账号同 session 内容，裸发成功、套模板必 flag）。先压缩为无害等价指令再中和。
@@ -61,10 +58,7 @@ func (p *Provider) buildBody(req *ChatRequest, tokens *Tokens, postmanModel stri
 	if wafNeutralizeEnabled() && !req.WafProbe {
 		upstreamQuery = wafNeutralize(upstreamQuery)
 	}
-	query := capUpstreamQuery(upstreamQuery)
-	if req.WafProbe {
-		query = upstreamQuery
-	}
+	query := upstreamQuery
 
 	input := map[string]interface{}{
 		"chatType":     "USER_QUERY",

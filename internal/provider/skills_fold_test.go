@@ -66,10 +66,6 @@ func TestFoldedSystemKeepsSkillList(t *testing.T) {
 	if strings.Contains(sec, "- full:") || strings.Contains(sec, "- claude: Catch-all") {
 		t.Fatalf("scattered kebab lines must not be absorbed into the skill list section: %q", sec[:200])
 	}
-	// 总长受上游上限约束
-	if len([]rune(query)) > MaxUpstreamQueryRunes {
-		t.Fatalf("query exceeds upstream limit: %d", len([]rune(query)))
-	}
 }
 
 // TestStripSystemReminders: 剥离 <system-reminder> 注入块（跨行、可多块），
@@ -131,65 +127,11 @@ func TestFoldedSectionOrderUnchanged(t *testing.T) {
 	}
 }
 
-// TestCapUpstreamQuerySections: 超限时按权重整段丢弃。
-func TestCapUpstreamQuerySections(t *testing.T) {
-	mk := func(n, weight int, text string) []querySection {
-		out := make([]querySection, n)
-		for i := range out {
-			out[i] = querySection{Text: text, Weight: weight}
-		}
-		return out
-	}
-	// 1) 不超限直通。
-	small := []querySection{
-		{Text: "skills", Weight: 3},
-		{Text: "task", Weight: 3},
-		{Text: strings.Repeat("a", 100), Weight: 1},
-		{Text: "tail", Weight: 3},
-	}
-	if got := capUpstreamQuerySections(small); got != "skills\n\ntask\n\n"+strings.Repeat("a", 100)+"\n\ntail" {
-		t.Fatalf("under limit must pass through verbatim, got %q", got)
-	}
-	// 2) 超限：低段从最旧开始丢，高段全存。
-	old := strings.Repeat("旧", 2000)
-	older := strings.Repeat("更旧", 3000) // 6000 runes: pushes joined over the 9900 limit so drop logic engages
-	mid := strings.Repeat("中", 2000)
-	over := []querySection{
-		{Text: "SKILLS", Weight: 3},
-		{Text: older, Weight: 1},
-		{Text: old, Weight: 1},
-		{Text: mid, Weight: 2},
-		{Text: "TASK", Weight: 3},
-		{Text: "TAIL", Weight: 3},
-	}
-	got := capUpstreamQuerySections(over)
-	for _, keep := range []string{"SKILLS", "TASK", "TAIL", "中"} {
-		if !strings.Contains(got, keep) {
-			t.Errorf("weight-3/2 section must survive: %q", keep)
-		}
-	}
-	if strings.Contains(got, "更旧") {
-		t.Error("oldest low-weight section must be dropped first")
-	}
-	if !strings.Contains(got, "...[omitted:") {
-		t.Errorf("omission marker with count required, got %q", got)
-	}
-	// 3) 全低段超限：丢到剩最新一条低段 + 标记。
-	lows := mk(8, 1, strings.Repeat("x", 2000))
-	got = capUpstreamQuerySections(lows)
-	if !strings.Contains(got, "...[omitted:") {
-		t.Error("marker required when dropping low sections")
-	}
-	if got := len([]rune(got)); got > 9900 {
-		t.Errorf("result must stay under limit, got %d runes", got)
-	}
-}
-
 // TestFoldedProbeQueryUncapped 只钉 seed 层契约：探针请求（wafProbe=true）经
 // splitMessagesSeed 折叠后，可疑内容作为逐字 tail 落在整条 query 结尾、且不被加上
 // [User] 角色前缀——保证 sections 化改造不重新引入角色前缀污染（见 ChatRequest.WafProbe）。
-// 本测试不覆盖出站层的 cap/中和旁路：那发生在 request.go 的 !req.WafProbe 守卫，
-// 由既有 TestBuildBodyWafProbeBypass 以 >10000 rune 输入验证；勿据本测试推断"未被 cap/中和"。
+// 本测试不覆盖出站层的中和旁路：那发生在 request.go 的 !req.WafProbe 守卫，
+// 由既有 TestBuildBodyWafProbeBypass 验证；勿据本测试推断"未被中和"。
 //
 // 折叠路径（convID==""）段序为 [任务段, 历史段, tail]，逐字 tail 在最后，故本测试断言：
 // 断言1 HasSuffix(query, probe)——tail 逐字落在结尾、结尾未被截断/追加；

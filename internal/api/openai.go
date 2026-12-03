@@ -32,9 +32,11 @@ func (s *Server) openAI(w http.ResponseWriter, r *http.Request) {
 		openAIError(w, 400, "model and messages are required", "invalid_request_error")
 		return
 	}
-	if err := s.resolveVisionMessages(r.Context(), req.Messages); err != nil {
-		provider.Trace(r.Context(), "client.vision_failed", map[string]interface{}{"error": err.Error()})
-		openAIError(w, 400, "图片识别失败: "+err.Error(), "invalid_request_error")
+	// 图片直通（presign + toolResponses[].attachments 通道）：带图请求置 passthrough flag，
+	// 走两阶段带图对话；提取失败（URL 拉不回等）回 400。
+	if !s.prepareVisionRequest(w, r, &req, func(w http.ResponseWriter, status int, msg, typ string) {
+		openAIError(w, status, msg, typ)
+	}) {
 		return
 	}
 	if kind, ok := provider.UnsupportedMediaContent(req.Messages); ok {

@@ -11,12 +11,9 @@ type splitResult struct {
 	Query string
 }
 
-// querySection 是折叠路径的一个渲染段，携带丢弃权重：3=高（skills/task/tail，
-// 永不丢）、2=中（system 段）、1=低（历史 user/assistant/tool-result 段，从最旧
-// 开始丢）。cap 超限时按权重整段丢弃，替代旧的固定 30% 中段切除。
+// querySection 是折叠路径的一个渲染段。
 type querySection struct {
-	Text   string
-	Weight int
+	Text string
 }
 
 func toolTail(messages []ChatMessage) bool {
@@ -58,52 +55,14 @@ func formatAssistantToolCalls(raw json.RawMessage) string {
 	return strings.Join(out, "\n\n")
 }
 
-// countFoldedToolResults 返回一条消息在折叠时会贡献的 tool-result 条数（OpenAI 的 role:"tool"
-// 记 1；Anthropic user 轮里按其携带的 tool_result block 数计），供 foldedToolResultBudget 按
-// 「总条数」公平分摊预算。text block 及无法解析的内容不计入。
-func countFoldedToolResults(msg ChatMessage) int {
-	if msg.Role == "tool" {
-		return 1
-	}
-	var blocks []map[string]interface{}
-	if json.Unmarshal(msg.Content, &blocks) != nil {
-		return 0
-	}
-	n := 0
-	for _, b := range blocks {
-		if b["type"] == "tool_result" {
-			n++
-		}
-	}
-	return n
-}
-
-// foldedToolResultBudget 按本次请求里参与折叠的 tool-result 总条数，动态分摊单条结果的 rune
-// 预算：条数少时每条拿到大配额（尽量完整保留），多时自动收紧、公平均分 FoldedToolResultTotalBudgetRunes
-// 总预算，并夹一个 MinFoldedToolResultRunes 下限保证每条都留得下关键头尾。整段最终仍由
-// capUpstreamQuery 兜底到 MaxUpstreamQueryRunes 以内。
-func foldedToolResultBudget(count int) int {
-	if count <= 1 {
-		return FoldedToolResultTotalBudgetRunes
-	}
-	per := FoldedToolResultTotalBudgetRunes / count
-	if per < MinFoldedToolResultRunes {
-		per = MinFoldedToolResultRunes
-	}
-	return per
-}
-
 // foldedToolResultParts 把一条历史 tool-result 消息（OpenAI 的 role:"tool"，或 Anthropic
 // 在 user 轮里携带的 tool_result blocks）渲染成带标签的 "[Tool Result id=..]\n<content>" 片段，
-// 供 conversationId=null 的 USER_QUERY 折叠路径复用。单条结果内容按传入的 budget（由
-// foldedToolResultBudget 依当前 tool result 条数动态算出）保头保尾、中段省略，避免某条超大输出
-// 把整段折叠挤爆（整段最终仍由 capUpstreamQuery 兜底）。只放开工具「结果」内容——assistant 的
+// 供 conversationId=null 的 USER_QUERY 折叠路径复用。只放开工具「结果」内容——assistant 的
 // 工具调用参数仍只经 formatAssistantToolCalls 输出工具名、不含 arguments，故不会新增参数泄漏面。
 // 无法解析出任何结果时返回 nil，由调用方回退到占位标记。
-func foldedToolResultParts(msg ChatMessage, budget int) []string {
+func foldedToolResultParts(msg ChatMessage) []string {
 	if msg.Role == "tool" {
-		content := truncateMiddleRunes(ExtractText(msg.Content), budget)
-		return []string{fmt.Sprintf("[Tool Result id=%s]\n%s", msg.ToolCallID, content)}
+		return []string{fmt.Sprintf("[Tool Result id=%s]\n%s", msg.ToolCallID, ExtractText(msg.Content))}
 	}
 	var blocks []map[string]interface{}
 	if json.Unmarshal(msg.Content, &blocks) != nil {
@@ -118,8 +77,7 @@ func foldedToolResultParts(msg ChatMessage, budget int) []string {
 			if failed, _ := b["is_error"].(bool); failed {
 				label = "Tool Error"
 			}
-			content := truncateMiddleRunes(toolResultText(b["content"]), budget)
-			parts = append(parts, fmt.Sprintf("[%s id=%s]\n%s", label, id, content))
+			parts = append(parts, fmt.Sprintf("[%s id=%s]\n%s", label, id, toolResultText(b["content"])))
 		case "text":
 			// tool_result 与 text 混排的 user 轮：一并保留用户文本，避免折叠时丢历史提问。
 			if text, _ := b["text"].(string); text != "" {
@@ -143,11 +101,11 @@ func stripSystemReminders(text string) string {
 
 // foldedSystemParts 把一条折叠路径里的 system 消息拆成「清单块 + 其余文本」两部分：
 //   - skills 清单（连续 ≥minSkillBlockLines 行的 "- name: description" 行块）压成
-//     "- name: 描述首句"——清单是模型调用 skills 的唯一依据，按 FoldedSkillListRunes
-//     独立预算兜底（2026-09-17 线上：89 条 ~28K 的清单在 FoldedSystemBudgetRunes=2000
-//     的保头保尾下全丢，经网关的模型整个会话都看不到 skills）。块可多处出现，全部收集；
-//     行数门槛把 ponytail 强度表（1-2 行）等杂散 kebab 列表排除在外。
-//   - 其余文本走原 FoldedSystemBudgetRunes 保头保尾。
+//     "- name: 描述首句"——清单是模型调用 skills 的唯一依据，压缩后可读且完整
+//     （2026-09-17 线上：清单被整体截丢，经网关的模型整个会话都看不到 skills）。
+//     块可多处出现，全部收集；行数门槛把 ponytail 强度表（1-2 行）等杂散 kebab
+//     列表排除在外。
+//   - 其余文本原样保留。
 //
 // 没有清单时返回 (nil, 原文)，调用方按原路径渲染。
 func foldedSystemParts(text string) (skillLines []string, rest string) {
@@ -192,47 +150,10 @@ func foldedSystemParts(text string) (skillLines []string, rest string) {
 // 清单的实际形态），避免把 markdown 普通列表误当清单压缩。
 var skillEntryRe = regexp.MustCompile(`^- ([a-z0-9][a-z0-9-]{1,60}): (.+)$`)
 
-// foldSkillList 把压缩后的清单条目按 FoldedSkillListRunes 兜底。策略：名字优先——
-// 先全量写「- name」（名字即 Skill 工具的调用参数，全部在场是底线），剩余预算再按序
-// 把条目升级为「- name: 描述」（前段条目优先，与清单字母序一致）。
+// foldSkillList 拼接压缩后的清单条目（每条已压成 "- name: 描述首句"，名字即 Skill
+// 工具的调用参数，全部在场）。
 func foldSkillList(entries []string) string {
-	bare := make([]string, len(entries))
-	for i, e := range entries {
-		name := strings.TrimPrefix(e, "- ")
-		if j := strings.Index(name, ": "); j > 0 {
-			name = name[:j]
-		}
-		bare[i] = "- " + name
-	}
-	fixed := 0
-	for _, b := range bare {
-		fixed += len([]rune(b)) + 1
-	}
-	if fixed > FoldedSkillListRunes {
-		// 名字都放不下：按序截尾（字母序在先的条目保留）。
-		var b strings.Builder
-		for _, bLine := range bare {
-			if b.Len()+len([]rune(bLine))+1 > FoldedSkillListRunes {
-				break
-			}
-			b.WriteString(bLine)
-			b.WriteString("\n")
-		}
-		return strings.TrimRight(b.String(), "\n")
-	}
-	// 名字全保后，剩余预算按序升级为带描述形态。
-	var b strings.Builder
-	left := FoldedSkillListRunes - fixed
-	for i, e := range entries {
-		if left >= len([]rune(e))-len([]rune(bare[i])) {
-			b.WriteString(e)
-			left -= len([]rune(e)) - len([]rune(bare[i]))
-		} else {
-			b.WriteString(bare[i])
-		}
-		b.WriteString("\n")
-	}
-	return strings.TrimRight(b.String(), "\n")
+	return strings.Join(entries, "\n")
 }
 
 // splitMessagesSeed 带补种标志的折叠/切分主逻辑。
@@ -289,7 +210,8 @@ func (p *Provider) splitMessagesSeed(messages []ChatMessage, convID string, wafP
 				break
 			}
 		}
-		// 这里不做截断；上游 10000 字符硬上限由出站前的 capUpstreamQuery 统一兜底。
+		// 这里不做截断：上游 10000 rune query 上限已实测消失（2026-11-27，950k 直通），
+		// query 原样出站。
 		if queryIdx >= 0 {
 			query = ExtractText(messages[queryIdx].Content)
 		}
@@ -304,31 +226,15 @@ func (p *Provider) splitMessagesSeed(messages []ChatMessage, convID string, wafP
 	// 未命中任何会话（冷启动/首轮/指纹未命中）：
 	// 绝不使用 seedingMessages —— 上游 Postman 会以 INPUT_VALIDATION_ERROR/Forbidden 拒收
 	// （已由网页/桌面全量抓包证实：真实客户端多轮只靠 conversationId，从不发 seedingMessages）。
-	// 改为把完整历史线性折叠进单条 USER_QUERY（conversationId=null）。折叠路径逐段设预算
-	// （system / 历史文本 / 待处理 tool-tail，见 types.go 的 Folded* 预算），且把「原始任务」
-	// 后置渲染在紧贴最新一轮的位置——这两点保证原始任务永远落在 capUpstreamQuery 的尾部
-	// 保留区，不再被巨型 system 消息挤进中段省略区（2026-09-10 线上事故）。
-	// 后续轮次靠稳定指纹命中 conversationId 后自动切回增量发送。
-	// 先数出折叠范围内的 tool-result 总条数，据此动态分摊单条预算：
-	// 条数少时每条留得多，多时自动收紧，避免固定单条上限在短会话浪费预算、长会话又超预算。
-	foldedResultCount := 0
-	for i, msg := range messages {
-		if i == queryIdx || i >= skipFrom {
-			continue
-		}
-		if msg.Role == "tool" || isAnthropicToolResult(msg) {
-			foldedResultCount += countFoldedToolResults(msg)
-		}
-	}
-	perResultBudget := foldedToolResultBudget(foldedResultCount)
+	// 改为把完整历史线性折叠进单条 USER_QUERY（conversationId=null）。历史上（上游尚有
+	// 10000 rune query 上限时）折叠路径曾逐段设预算截断；2026-11-27 实测该上限已消失，
+	// 现为全量渲染、不再截断。后续轮次靠稳定指纹命中 conversationId 后自动切回增量发送。
 
-	// 任务消息：折叠时从时间序拎出、后置渲染在 tail 之前，保住它落在 capUpstreamQuery 的
-	// 尾部保留区。选哪条 user 消息按路径分：
+	// 任务消息：折叠时从时间序拎出。选哪条 user 消息按路径分：
 	//   - tool-tail 重放：tool 循环之前最近的一条 user 消息——正是这批待处理 tool results
 	//     所回应的「本轮问题」。此前误取「首条 user 消息」（多轮会话里往往是环境上下文或
-	//     旧问题），本轮问题作为普通折叠上下文落入中段省略区，模型只看到孤立的工具结果，
-	//     回复「缺少具体任务目标」（2026-09-15 codex /v1/responses 线上形态；/v1/messages
-	//     的同类反馈同根因）。
+	//     旧问题），本轮问题与工具结果割裂，模型回复「缺少具体任务目标」（2026-09-15
+	//     codex /v1/responses 线上形态；/v1/messages 的同类反馈同根因）。
 	//   - 普通续聊：首条 user 消息（原始任务），与 2026-09-10 事故的修复契约一致。
 	taskIdx := -1
 	if isToolTail {
@@ -351,21 +257,19 @@ func (p *Provider) splitMessagesSeed(messages []ChatMessage, convID string, wafP
 		}
 	}
 
-	// contextParts 逐条携带丢弃权重（见 querySection）：system 段 Weight 2（中），
-	// 历史 user/assistant/tool-result 段 Weight 1（低，时间越早价值越低，丢弃从最旧开始）。
 	var contextParts []querySection
-	var skillsBlock string // skills 清单段：前置渲染（见 sections 组装处的 cap 头部保留区契约）
+	var skillsBlock string // skills 清单段：前置渲染（时间序上清单来自 system，置最前最自然）
 	for i, msg := range messages {
 		if i == queryIdx || i == taskIdx || i >= skipFrom {
 			continue
 		}
 		if msg.Role == "tool" || isAnthropicToolResult(msg) {
-			if parts := foldedToolResultParts(msg, perResultBudget); len(parts) > 0 {
+			if parts := foldedToolResultParts(msg); len(parts) > 0 {
 				for _, part := range parts {
-					contextParts = append(contextParts, querySection{Text: part, Weight: 1})
+					contextParts = append(contextParts, querySection{Text: part})
 				}
 			} else {
-				contextParts = append(contextParts, querySection{Text: "[Previous tool result omitted]", Weight: 1})
+				contextParts = append(contextParts, querySection{Text: "[Previous tool result omitted]"})
 			}
 			continue
 		}
@@ -373,67 +277,57 @@ func (p *Provider) splitMessagesSeed(messages []ChatMessage, convID string, wafP
 		switch msg.Role {
 		case "system":
 			if text != "" {
-				// skills 清单独立压缩（独立预算），其余文本走常规保头保尾——
-				// 清单是模型调用 skills 的唯一依据，不能被散文预算挤掉。
+				// skills 清单压缩为「- name: 描述首句」：清单是模型调用 skills 的唯一依据。
 				skillLines, rest := foldedSystemParts(text)
 				if len(skillLines) > 0 {
-					// 使用指令随清单同行：中段省略会吃掉 user 段 system-reminder 里的
-					// skills 上下文（2026-09-23 线上：模型见名单却不知如何调用，从不
-					// 发起 Skill 工具调用），指令必须与清单绑死在头部保留区。
+					// 使用指令随清单同行：折叠路径里 user 段 system-reminder 的 skills
+					// 上下文可能被剥（2026-09-23 线上：模型见名单却不知如何调用，从不
+					// 发起 Skill 工具调用），指令必须与清单绑死在头部。
 					skillsBlock = "[System skills]\n" +
 						"(The list below is the available Skill directory. When the user's task matches one of these skills, call the Skill tool with `skill: <name>` as the first action.)\n" +
 						foldSkillList(skillLines)
 				}
 				if strings.TrimSpace(rest) != "" {
-					contextParts = append(contextParts, querySection{Text: "[System]\n" + truncateMiddleRunes(rest, FoldedSystemBudgetRunes), Weight: 2})
+					contextParts = append(contextParts, querySection{Text: "[System]\n" + rest})
 				}
 			}
 		case "user":
 			if text != "" {
-				contextParts = append(contextParts, querySection{Text: "[User]\n" + truncateMiddleRunes(text, FoldedTextMsgBudgetRunes), Weight: 1})
+				contextParts = append(contextParts, querySection{Text: "[User]\n" + text})
 			}
 		case "assistant":
 			block := "[Assistant]"
 			if text != "" {
-				block = "[Assistant]\n" + truncateMiddleRunes(text, FoldedTextMsgBudgetRunes)
+				block = "[Assistant]\n" + text
 			}
 			if calls := formatAssistantToolCalls(msg.ToolCalls); calls != "" {
 				block += "\n\n" + calls
 			}
-			contextParts = append(contextParts, querySection{Text: block, Weight: 1})
+			contextParts = append(contextParts, querySection{Text: block})
 		}
 	}
-	// 折叠分段顺序。tool-tail 重放：历史在前，本轮任务居中（紧贴待处理 tool 结果，
-	// 落在 cap 的尾部保留区），2026-09-15 契约。普通续聊：原始任务置于最前——
-	// 2026-09-17 线上事故：任务「后置渲染」紧贴最新消息，时间序等价于 assistant 答完后
-	// 用户又下达了原始任务，模型把首任务读成新指令与最新消息并列，答非所问。前置则
-	// 时间序正确，且恒落 capUpstreamQuery 头部 30% 保留区（与尾部同样安全）。
-	// 重放模式下待处理 tool-tail 也截预算（单条巨结果会吃光尾部窗口）；
+	// 折叠分段顺序。tool-tail 重放：历史在前，本轮任务居中（紧贴待处理 tool 结果），
+	// 2026-09-15 契约。普通续聊：原始任务置于最前——2026-09-17 线上事故：任务紧贴
+	// 最新消息时时间序等价于 assistant 答完后用户又下达了原始任务，模型把首任务读成
+	// 新指令与最新消息并列，答非所问。前置则时间序正确。
 	// 普通对话把最新用户输入标注为 [User] 以保留角色边界。
-	// 段落权重（见 querySection）：高=task/skills/tail（三次线上事故的存活契约），
-	// 中=system，低=历史文本与工具结果（时间越早价值越低，丢弃从最旧开始）。
 	sections := make([]querySection, 0, 8)
 	taskBlock := ""
 	if taskIdx >= 0 {
-		// 注入块剥离后再截断：2000 rune 预算花在任务句上，而不是 CLAUDE.md。
+		// 注入块剥离后再渲染：任务预算花在任务句上，而不是 CLAUDE.md。
 		if task := stripSystemReminders(ExtractText(messages[taskIdx].Content)); task != "" {
-			taskBlock = "[User (task)]\n" + truncateMiddleRunes(task, FoldedTextMsgBudgetRunes)
+			taskBlock = "[User (task)]\n" + task
 		}
 	}
-	// skills 清单段恒置最前：落在 capUpstreamQuery 头部 30% 保留区，永不落入中段省略区——
-	// 折叠总量超 10000 时（如长会话 64K tool results），中段里的清单照样会被 cap 掐尾，
-	// 模型只看到半个名单（2026-09-17 端到端重放实测：[System skills] 在中段时尾部条目丢失）。
 	if skillsBlock != "" {
-		sections = append(sections, querySection{Text: skillsBlock, Weight: 3})
+		sections = append(sections, querySection{Text: skillsBlock})
 	}
 	if !isToolTail && taskBlock != "" {
-		sections = append(sections, querySection{Text: taskBlock, Weight: 3})
+		sections = append(sections, querySection{Text: taskBlock})
 	}
-	// context 逐段入列（而非整段拼一块）：丢弃粒度到「段内单条历史消息」，Task 5 的
-	// cap 按权重从最旧一段开始丢。"\n\n".join 结合律保证逐段入列与旧的整段拼接字节一致。
 	sections = append(sections, contextParts...)
 	if isToolTail && taskBlock != "" {
-		sections = append(sections, querySection{Text: taskBlock, Weight: 3})
+		sections = append(sections, querySection{Text: taskBlock})
 	}
 	tail := query
 	if contextSeed {
@@ -441,7 +335,7 @@ func (p *Provider) splitMessagesSeed(messages []ChatMessage, convID string, wafP
 		// 模型复述任务状态即建立会话，第二轮增量带上最新消息。
 		tail = seedSummaryInstruction
 	} else if isToolTail {
-		tail = truncateMiddleRunes(query, FoldedTailToolResultRunes)
+		tail = query
 	} else if queryIdx >= 0 && query != "" {
 		// 探针请求不加 “[User]\n” 角色标注：探针必须逐字复现可疑内容，任何前缀
 		// 都改变字节形状（见 ChatRequest.WafProbe 注释）。
@@ -452,40 +346,18 @@ func (p *Provider) splitMessagesSeed(messages []ChatMessage, convID string, wafP
 		}
 	}
 	if tail != "" {
-		sections = append(sections, querySection{Text: tail, Weight: 3})
+		sections = append(sections, querySection{Text: tail})
 	}
-	// 探针需逐字：cap 前跳过截断，契约与 request.go 的 WafProbe 旁路一致。
-	if wafProbe {
-		return splitResult{Query: joinWeightedSections(sections)}
-	}
-	return splitResult{Query: capUpstreamQuerySections(sections)}
+	return splitResult{Query: joinSections(sections)}
 }
 
-// joinWeightedSections 按 section 顺序拼接出站 query，拼接行为与旧 strings.Join
-// 一致。它现在是 capUpstreamQuerySections 的内部 helper：cap 先用它算全量长度并在
-// 不超限时直通，超限时再按权重整段丢弃。
-func joinWeightedSections(sections []querySection) string {
+// joinSections 按 section 顺序拼接出站 query，与折叠产物历史拼接行为一致。
+func joinSections(sections []querySection) string {
 	parts := make([]string, len(sections))
 	for i, s := range sections {
 		parts[i] = s.Text
 	}
 	return strings.Join(parts, "\n\n")
-}
-
-// capUpstreamQuery 把出站 query 压进上游 MaxUpstreamQueryRunes（10000 字符）校验上限。
-// 超限时保留开头（系统提示核心）与结尾（最新一轮输入，信息权重最高），省略中段并留标记。
-// 只改出站文本、不触碰 req.Messages，因此不影响会话指纹与账号粘性。
-func capUpstreamQuery(q string) string {
-	const marker = "\n\n...[middle context omitted: upstream limits query to 10000 chars]...\n\n"
-	// 留 100 字符余量，防止服务端计数口径（如换行/转义）与本地存在细微差异。
-	limit := MaxUpstreamQueryRunes - 100
-	runes := []rune(q)
-	if len(runes) <= limit {
-		return q
-	}
-	head := limit * 3 / 10
-	tailLen := limit - head - len([]rune(marker))
-	return string(runes[:head]) + marker + string(runes[len(runes)-tailLen:])
 }
 
 // titlePromptMarker 是 Claude Code 会话标题生成请求的模板头（system prompt 首句）。
@@ -667,95 +539,6 @@ func stripAttributionReminder(q string) string {
 	}
 	closeTag := i + closeRel + len("</system-reminder>")
 	return q[:openTag] + q[closeTag:]
-}
-
-// capUpstreamQuerySections 把折叠段列表压进上游 10000 rune 校验上限。
-// 语义（设计文档 2026-09-18 改动三）：
-//   - 不超限：按原顺序直通，与旧拼接逐字节一致。
-//   - 超限：先丢低权重段（从最旧开始），不够再丢中权重段；高权重段（skills/
-//     task/tail）永不丢。丢弃以整段为单位，段内不截断（段预算已约束过）。
-//   - 丢弃时在首个被丢段的位置插入 "...[omitted: N older history sections]..." 标记。
-//   - 标记计入长度：丢弃阈值按 limit-markerReserve 预扣，且最终以「含标记产物
-//     ≤ limit」为准返回，保证出站串必定不超上限。
-//   - 防御兜底：只剩高段仍超限（理论不可能：4000+2000+2800=8800），
-//     回退 capUpstreamQuery 字符串硬切。
-func capUpstreamQuerySections(sections []querySection) string {
-	const limit = MaxUpstreamQueryRunes - 100
-	// markerReserve 为省略标记（约 41 rune）加分隔符预留余量，从丢弃阈值里预扣，
-	// 使「含标记的最终产物」而非「仅保留段」落在 limit 内。
-	const markerReserve = 80
-	joined := joinWeightedSections(sections)
-	if len([]rune(joined)) <= limit {
-		return joined
-	}
-	budget := limit - markerReserve
-	// drop 从最旧的「可丢段」（Weight < minWeight）开始丢，直到装得下 budget。
-	drop := func(minWeight int) (keep []bool, dropped int) {
-		keep = make([]bool, len(sections))
-		for i := range keep {
-			keep[i] = true
-		}
-		total := len([]rune(joined))
-		for i := 0; i < len(sections); i++ {
-			if sections[i].Weight >= minWeight {
-				continue // 高于本档的不丢
-			}
-			total -= len([]rune(sections[i].Text)) + 2 // "\n\n" 分隔
-			keep[i] = false
-			dropped++
-			if total <= budget {
-				break
-			}
-		}
-		return keep, dropped
-	}
-	keep, dropped := drop(2) // 丢 Weight<2（即 1）
-	if kept := keptJoin(sections, keep); kept != "" && len([]rune(kept)) > budget {
-		keep, dropped = drop(3) // 中段也超：继续丢 Weight<3（即 1、2）
-	}
-	if dropped > 0 {
-		marker := fmt.Sprintf("...[omitted: %d older history sections]...", dropped)
-		// 标记插在首个被丢段的位置（时间序即位置序），保持前后文邻接关系。
-		withMarker := insertOmissionMarker(sections, keep, marker)
-		if len([]rune(withMarker)) > limit {
-			// 只剩高段仍超（理论不可能）：字符串硬切兜底。
-			return capUpstreamQuery(withMarker)
-		}
-		return withMarker
-	}
-	result := keptJoin(sections, keep)
-	if len([]rune(result)) > limit {
-		return capUpstreamQuery(result)
-	}
-	return result
-}
-
-// keptJoin 只拼接 keep[i]=true 的段。
-func keptJoin(sections []querySection, keep []bool) string {
-	var parts []string
-	for i, s := range sections {
-		if keep[i] {
-			parts = append(parts, s.Text)
-		}
-	}
-	return strings.Join(parts, "\n\n")
-}
-
-// insertOmissionMarker 在首个被丢段的位置插入省略标记后返回最终串。
-func insertOmissionMarker(sections []querySection, keep []bool, marker string) string {
-	var parts []string
-	inserted := false
-	for i, s := range sections {
-		if !keep[i] {
-			if !inserted {
-				parts = append(parts, marker)
-				inserted = true
-			}
-			continue
-		}
-		parts = append(parts, s.Text)
-	}
-	return strings.Join(parts, "\n\n")
 }
 
 // seedSummaryInstruction 是补种轮的 tail 指令：让模型对折叠历史做一段话总结，

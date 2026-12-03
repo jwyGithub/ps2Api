@@ -55,7 +55,7 @@
   }
 
   function bootstrapDashboard() {
-    var names = ['fragments/topnav.html', 'fragments/sidebar.html', 'fragments/page-overview.html', 'fragments/page-stats.html', 'fragments/page-reqlogs.html', 'fragments/page-sql.html', 'fragments/page-waf.html', 'fragments/page-pools.html', 'fragments/page-quota.html', 'fragments/page-routing.html', 'fragments/page-modelmap.html', 'fragments/page-apikeys.html', 'fragments/page-settings.html', 'fragments/page-proxies.html', 'fragments/page-vision.html', 'fragments/drawer.html'];
+    var names = ['fragments/topnav.html', 'fragments/sidebar.html', 'fragments/page-overview.html', 'fragments/page-stats.html', 'fragments/page-reqlogs.html', 'fragments/page-sql.html', 'fragments/page-waf.html', 'fragments/page-pools.html', 'fragments/page-quota.html', 'fragments/page-routing.html', 'fragments/page-modelmap.html', 'fragments/page-apikeys.html', 'fragments/page-settings.html', 'fragments/page-proxies.html', 'fragments/drawer.html'];
     return Promise.all(names.map(loadFragment)).then(function (parts) {
       var app = document.getElementById('dashboard-app');
       if (!app) return;
@@ -148,7 +148,7 @@
     state.page = page;
     document.querySelectorAll('.page').forEach(function (el) { el.classList.toggle('active', el.id === 'page-' + page); });
     document.querySelectorAll('.sidebar-item[data-page]').forEach(function (el) { el.classList.toggle('active', el.dataset.page === page); });
-    var names = { overview:'概览', stats:'统计分析', reqlogs:'请求日志', sql:'数据查询', waf:'WAF 检测', pools:'号池 & 额度', routing:'路由策略', modelmap:'模型映射', proxies:'代理出口', vision:'图片识别', apikeys:'API KEY 管理', settings:'系统设置' };
+    var names = { overview:'概览', stats:'统计分析', reqlogs:'请求日志', sql:'数据查询', waf:'WAF 检测', pools:'号池 & 额度', routing:'路由策略', modelmap:'模型映射', proxies:'代理出口', apikeys:'API KEY 管理', settings:'系统设置' };
     setText('#crumb', names[page] || page);
     if (page === 'reqlogs') renderReqLogsReal();
     if (page === 'sql') renderSqlPresets();
@@ -157,7 +157,6 @@
     if (page === 'routing') renderRoutingReal();
     if (page === 'modelmap') renderModelMapReal();
     if (page === 'proxies') renderProxiesReal();
-    if (page === 'vision') renderVisionReal();
     if (page === 'settings') renderSettingsReal();
     if (page === 'apikeys') renderKeysReal();
     refreshCurrentPage();
@@ -215,7 +214,6 @@
       routing: ['settings'],
       modelmap: ['settings'],
       proxies: ['settings'],
-      vision: ['settings'],
       settings: ['settings'],
       apikeys: ['keys'],
       sql: [],
@@ -228,7 +226,7 @@
   function renderAll() {
     renderRealData(); renderStatsReal(); renderChartsReal(); renderTopAccounts();
     renderPoolsReal(); renderQuotaReal();
-    renderRoutingReal(); renderSettingsReal(); renderProxiesReal(); renderVisionReal(); renderKeysReal(); renderOverviewActivity(); renderSidebarBadges();
+    renderRoutingReal(); renderSettingsReal(); renderProxiesReal(); renderKeysReal(); renderOverviewActivity(); renderSidebarBadges();
     renderCacheProbeReal();
   }
 
@@ -1027,8 +1025,8 @@
     if (host2) host2.textContent = window.location.protocol + '//' + window.location.host;
     var form = document.getElementById('settingsForm');
     if (form) {
-      // 代理(group=proxy)、图片识别(group=vision)相关项已迁移到各自独立菜单页，通用设置表单不再渲染。
-      form.innerHTML = state.settingsDefs.filter(function (d) { return d.group !== 'proxy' && d.group !== 'vision' && d.group !== 'modelmap'; }).map(function (d) {
+      // 代理(group=proxy)相关项已迁移到独立菜单页，通用设置表单不再渲染。
+      form.innerHTML = state.settingsDefs.filter(function (d) { return d.group !== 'proxy' && d.group !== 'modelmap'; }).map(function (d) {
         var val = state.settings[d.key] != null ? state.settings[d.key] : d.default;
         var input;
         if (d.type === 'bool') {
@@ -1308,38 +1306,6 @@
     api('/api/settings', { method: 'PUT', body: JSON.stringify({ settings: { model_mapping: Object.keys(payload).length ? JSON.stringify(payload) : '' } }) })
       .then(function () { toast('模型映射已保存并生效'); state.modelMap = null; return refreshCurrentPage().then(renderModelMapReal); })
       .catch(function (e) { toast(e.message); });
-  };
-
-  // ─── 图片识别（独立页面，group=vision）──────────────────────────
-  function renderVisionReal() {
-    var form = document.getElementById('visionForm');
-    if (!form) return;
-    var defs = (state.settingsDefs || []).filter(function (d) { return d.group === 'vision'; });
-    if (!defs.length) { form.innerHTML = '<div class="text-[12px]" style="color:var(--muted)">配置项加载中…</div>'; return; }
-    form.innerHTML = defs.map(function (d) {
-      var val = state.settings[d.key] != null ? state.settings[d.key] : d.default;
-      var input;
-      if (d.type === 'bool') {
-        input = '<label class="switch"><input type="checkbox" data-vkey="'+d.key+'" '+(val === 'true' ? 'checked' : '')+'><div class="slider"></div></label>';
-      } else if (d.type === 'select') {
-        input = '<select class="input" data-vkey="'+d.key+'" style="max-width:280px">' + (d.options || []).map(function (o) { return '<option value="'+esc(o)+'"'+(o === val ? ' selected' : '')+'>'+esc(o)+'</option>'; }).join('') + '</select>';
-      } else if (d.key === 'vision_api_key') {
-        input = '<input class="input font-mono" type="password" data-vkey="'+d.key+'" value="'+esc(val)+'" placeholder="未设置" style="max-width:280px">';
-      } else if (d.key === 'vision_prompt') {
-        input = '<textarea class="input" data-vkey="'+d.key+'" rows="3" style="max-width:360px;min-width:280px">'+esc(val)+'</textarea>';
-      } else {
-        input = '<input class="input font-mono" type="'+(d.type === 'number' ? 'number' : 'text')+'" data-vkey="'+d.key+'" value="'+esc(val)+'" style="max-width:280px">';
-      }
-      return '<div class="flex items-start justify-between gap-4 p-3 rounded-lg" style="background:var(--bg)"><div style="flex:1"><div class="text-[13px] font-semibold">'+esc(d.label)+'</div><div class="text-[12px] mt-0.5" style="color:var(--fg-2)">'+esc(d.description)+'</div></div>'+input+'</div>';
-    }).join('') + '<div class="pt-2 flex items-center gap-2"><button class="btn btn-primary" onclick="saveVision()">保存配置</button></div>';
-  }
-
-  window.saveVision = function () {
-    var payload = {};
-    document.querySelectorAll('#visionForm [data-vkey]').forEach(function (el) {
-      payload[el.dataset.vkey] = el.type === 'checkbox' ? (el.checked ? 'true' : 'false') : el.value;
-    });
-    api('/api/settings', {method:'PUT', body:JSON.stringify({settings:payload})}).then(function(){toast('图片识别配置已保存并生效');return refreshCurrentPage();}).catch(function(e){toast(e.message);});
   };
 
   // ─── 代理出口（独立页面）──────────────────────────────────────

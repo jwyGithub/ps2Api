@@ -75,9 +75,9 @@ func (s *Server) anthropic(w http.ResponseWriter, r *http.Request) {
 	req.ClientPath = r.URL.Path
 	req.ClientBody = string(raw)
 	req.ClientHeaders = inboundHeadersJSON(r.Header)
-	if err := s.resolveVisionMessages(r.Context(), req.Messages); err != nil {
-		provider.Trace(r.Context(), "client.vision_failed", map[string]interface{}{"error": err.Error()})
-		anthropicError(w, 400, "图片识别失败: "+err.Error(), "invalid_request_error")
+	// 图片直通（2026-12-03 探针打通的 presign + toolResponses[].attachments 通道）：
+	// 提取成功置 passthrough flag 走两阶段带图对话；提取失败（URL 拉不回等）回 400。
+	if !s.prepareVisionRequest(w, r, &req, anthropicError) {
 		return
 	}
 	if kind, ok := provider.UnsupportedMediaContent(req.Messages); ok {

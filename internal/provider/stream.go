@@ -83,8 +83,8 @@ func (p *Provider) streamInternal(ctx context.Context, acc *store.Account, req *
 		})
 	}()
 	// 冷启动补种：长会话在无会话命中时先发一轮上下文重建（折叠历史 + 摘要指令），
-	// 在服务端建立带历史的会话，随后主轮恢复增量发送——消除 10000 rune 截断
-	// 造成的答非所问（2026-09-17 设计，docs/superpowers/specs/2026-09-17-context-seed-design.md）。
+	// 在服务端建立带历史的会话，随后主轮恢复增量发送（2026-09-17 设计，
+	// docs/superpowers/specs/2026-09-17-context-seed-design.md）。
 	// 任何补种失败都回落单发折叠路径（绝不比无补种更差）；账号级失败
 	// （AuthFailed/QuotaExhausted/RateLimited）上抛给 router 换号重试。
 	if p.shouldSeed(acc.ID, req) {
@@ -108,15 +108,6 @@ func (p *Provider) streamInternal(ctx context.Context, acc *store.Account, req *
 	if n := WafSignatureHitCount(res.Diag.UpstreamBody); n > 0 {
 		Trace(ctx, "upstream.request.waf_signature_leak", map[string]interface{}{
 			"account_id": acc.ID, "hits": n, "body_bytes": len(bodyBytes),
-		})
-	}
-	// 出站 body 体检：超大 payload 是触发 Cloudflare WAF 403 的常见诱因，
-	// 提前告警以便定位（如历史工具原文、超大 schema 未压缩等）。仅告警不阻断。
-	if len(bodyBytes) > MaxRequestBodyWarnBytes {
-		Trace(ctx, "upstream.request.oversize", map[string]interface{}{
-			"account_id":      acc.ID,
-			"body_bytes":      len(bodyBytes),
-			"threshold_bytes": MaxRequestBodyWarnBytes,
 		})
 	}
 
