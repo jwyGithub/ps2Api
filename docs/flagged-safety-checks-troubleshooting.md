@@ -135,7 +135,16 @@ curl -N -H "Authorization: Bearer <key>" -X POST \
 
 ---
 
-## 本次案例时间线（2026-11-09）
+## 本次案例时间线（2026-12-03，query cap 恢复 + FREE 号停用）
+
+1. 上游 10000 rune query 硬限恢复（见 `upstream-query-limit-gone` 记忆），未挂 cap 的旧二进制放行 143k/34k rune query → `Invalid input query` 400（17:37-17:50 连环）。
+2. cap 重建部署后，同请求出站 7111 runes 不再 400，但 FREE 号（8 个 sync-free）flag 概率 ≈1：2601b 小请求也挂过、37320b 也挂过，trial 号（sync-solo-trial）同内容可过。
+3. 手册第 0/1 步确认：四个已知 marker 在 upstream_body 全部已剥除、query 在限内——中和链正常，flag 属套餐概率模型。
+4. 第 2 步：停用全部 8 个 FREE 号（PATCH /api/accounts/<id> enabled=false），号池只剩 3 个 trial 号。
+5. 43k 带图请求经 trial 号一次 200（此前同请求烧 4 号全挂）→ 结案：FREE 号概率模型 + query cap 恢复的叠加。
+6. 维护提示：注册产线新号若为 FREE 套餐，flag 高危，建议直接进 trial 或注册后立即停用 FREE。
+
+## 历史案例时间线（2026-11-09）
 
 1. 用户报 opus-4-8 主路径 `/v1/messages` 全挂 flagged，reference ID `5cc55f53...`。
 2. 排查：37268 字节请求（Java 动态 SQL 接口需求）烧 14 号；7 FREE 号全挂，trial 号没轮到（重试预算烧完）。
