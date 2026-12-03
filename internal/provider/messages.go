@@ -201,7 +201,11 @@ func (p *Provider) splitMessagesSeed(messages []ChatMessage, convID string, wafP
 		}
 		block := strings.Join(parts, "\n\n")
 		instruction := "\n\nProcess these tool results and continue. If you need another tool, emit <tool_call> markup; otherwise answer the user."
-		// 工具结果不截断：Postman 接受很大的单轮 query，截断只会让模型拿到残缺的工具输出。
+		// 折叠预算（2026-09-10 契约，2026-12-03 随 cap 恢复重新启用）：重放模式下
+		// 待处理 tool-tail 截预算（保头尾），防单条巨结果吃光 cap 尾部保留区、把
+		// 后置渲染的任务推进中段省略区。命中已有会话时 tool-tail 不截断（上方
+		// hasConv 分支直接返回，走不到这里）。
+		block = truncateMiddleRunes(block, FoldedTailToolResultRunes)
 		query = block + instruction
 	} else {
 		for i := len(messages) - 1; i >= 0; i-- {
@@ -288,17 +292,19 @@ func (p *Provider) splitMessagesSeed(messages []ChatMessage, convID string, wafP
 						foldSkillList(skillLines)
 				}
 				if strings.TrimSpace(rest) != "" {
-					contextParts = append(contextParts, querySection{Text: "[System]\n" + rest})
+					// 折叠预算（2026-09-10 契约，2026-12-03 随 cap 恢复重新启用）：
+					// 单条巨型 system 保头尾截中段，把 cap 尾部保留区让给任务块。
+					contextParts = append(contextParts, querySection{Text: "[System]\n" + truncateMiddleRunes(rest, FoldedSystemBudgetRunes)})
 				}
 			}
 		case "user":
 			if text != "" {
-				contextParts = append(contextParts, querySection{Text: "[User]\n" + text})
+				contextParts = append(contextParts, querySection{Text: "[User]\n" + truncateMiddleRunes(text, FoldedTextMsgBudgetRunes)})
 			}
 		case "assistant":
 			block := "[Assistant]"
 			if text != "" {
-				block = "[Assistant]\n" + text
+				block = "[Assistant]\n" + truncateMiddleRunes(text, FoldedTextMsgBudgetRunes)
 			}
 			if calls := formatAssistantToolCalls(msg.ToolCalls); calls != "" {
 				block += "\n\n" + calls
@@ -316,7 +322,9 @@ func (p *Provider) splitMessagesSeed(messages []ChatMessage, convID string, wafP
 	if taskIdx >= 0 {
 		// 注入块剥离后再渲染：任务预算花在任务句上，而不是 CLAUDE.md。
 		if task := stripSystemReminders(ExtractText(messages[taskIdx].Content)); task != "" {
-			taskBlock = "[User (task)]\n" + task
+			// 任务块预算：首条 user 消息可能携带巨量环境上下文（codex SDK 形态），
+			// 不截断会把任务句推进 cap 中段省略区（2026-09-10 事故同型）。
+			taskBlock = "[User (task)]\n" + truncateMiddleRunes(task, FoldedTextMsgBudgetRunes)
 		}
 	}
 	if skillsBlock != "" {

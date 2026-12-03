@@ -44,6 +44,26 @@ const (
 	// 该限制随上游部署状态波动，网关 cap 兜底必须常驻——上限消失时 cap 不生效
 	//（无副作用），恢复时自动保护出站。
 	MaxUpstreamQueryRunes = 10000
+
+	// 折叠路径逐段预算（2026-09-10 事故契约，2026-12-03 随 cap 恢复重新启用）：
+	// capUpstreamQuery 只做头 30%/尾 70% 的位置切分，巨型单段（42K system 等）
+	// 会把后置渲染的原始任务推进中段省略区。折叠层先把各段压进预算，让
+	// 任务块 + 待处理 tool-tail 恒落 cap 尾部保留区。
+
+	// FoldedSystemBudgetRunes 限制折叠路径里单条 system 消息的渲染长度（保头保尾）。
+	// skills 清单（foldedSystemParts 识别压缩）不占这个预算：清单是模型调用 skills
+	// 的唯一依据，由 FoldedSkillListRunes 独立兜底。
+	FoldedSystemBudgetRunes = 2000
+	// FoldedSkillListRunes 是 skills 清单压缩后的独立预算：每条压成
+	// "- name: 描述首句(≤80 rune)"，预算内装不下的尾部条目降级为「- name」。
+	FoldedSkillListRunes = 4000
+	// FoldedTextMsgBudgetRunes 限制折叠路径里单条历史 user/assistant 文本消息的渲染
+	// 长度，也是「原始任务」后置渲染时的长度上限。
+	FoldedTextMsgBudgetRunes = 2000
+	// FoldedTailToolResultRunes 限制重放模式下待处理 tool-tail（query 本体）的长度：
+	// 单条巨型工具结果若不截断会把 cap 尾部保留区整个吃掉，把后置渲染的任务再次
+	// 挤进省略区。仅作用于重放折叠路径；命中已有会话时 tool-tail 仍不截断。
+	FoldedTailToolResultRunes = 4000
 )
 
 // Tokens 兼容桌面（access_token）和 web（postman.sid）两种登录态。

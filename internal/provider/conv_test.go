@@ -321,8 +321,8 @@ func TestBuildBodyCapsOversizedQueryToUpstreamLimit(t *testing.T) {
 	if _, hasSeed := input["seedingMessages"]; hasSeed {
 		t.Fatalf("seedingMessages must not be used anymore")
 	}
-	// 上游 10000 rune query 上限已实测消失（2026-11-27），折叠路径全量渲染：
-	// 50K system 原样进 query，无中段 omit 标记。
+	// 上游 10000 rune 硬限已恢复（2026-12-03）：50K system 在折叠层截预算
+	// （FoldedSystemBudgetRunes 保头尾），出站 query 带中段截断标记且限内。
 	query := input["query"].(string)
 	if !strings.Contains(query, "HEAD") || !strings.Contains(query, "TAIL") {
 		t.Fatalf("folded system must keep head and tail")
@@ -330,8 +330,11 @@ func TestBuildBodyCapsOversizedQueryToUpstreamLimit(t *testing.T) {
 	if !strings.Contains(query, "hello") {
 		t.Fatalf("capped query lost latest turn: %q...", query[:80])
 	}
-	if !strings.Contains(query, strings.Repeat("x", 1000)) {
-		t.Fatalf("oversized system must now render in full (no upstream query limit)")
+	if n := len([]rune(query)); n > MaxUpstreamQueryRunes-100 {
+		t.Fatalf("query must fit upstream limit: %d", n)
+	}
+	if !strings.Contains(query, "truncated") && !strings.Contains(query, "middle context omitted") {
+		t.Fatalf("oversized system must be elided, got %d runes", len([]rune(query)))
 	}
 }
 
@@ -359,9 +362,10 @@ func TestBuildBodyFoldsHistoricalToolResultsIntoQuery(t *testing.T) {
 }
 
 func TestFoldedToolResultIsNotTruncated(t *testing.T) {
-	// 上游 query 长度限制已消失（2026-11-27 实测），历史 tool result 全量折叠进 query。
+	// 折叠路径本身不截断 tool result（截断统一由出站 capUpstreamQuery 兜底，
+	// 2026-12-03 上游 10000 rune 硬限恢复）。单条 10k 结果在 cap 内全量渲染。
 	p := New()
-	huge := strings.Repeat("A", 5000) + "MIDDLE_MARKER" + strings.Repeat("B", 5000)
+	huge := strings.Repeat("A", 5000) + "MIDDLE_MARKER" + strings.Repeat("B", 3000)
 	body := p.buildBody(&ChatRequest{Messages: []ChatMessage{
 		mustMsg(t, "user", "start"),
 		{Role: "assistant", ToolCalls: rawJSON(t, `[{"id":"call_1","type":"function","function":{"name":"shell","arguments":"{}"}}]`)},
@@ -370,7 +374,7 @@ func TestFoldedToolResultIsNotTruncated(t *testing.T) {
 	}}, &Tokens{PostmanSID: "sid", UserID: "u", WorkspaceID: "w", WorkspaceSubdomain: "sub"}, "test", 1)
 	query := body["input"].(map[string]interface{})["query"].(string)
 	if !strings.Contains(query, huge) {
-		t.Fatalf("oversized tool output must render in full, no middle elision")
+		t.Fatalf("tool output within cap budget must render in full")
 	}
 }
 
@@ -387,8 +391,13 @@ func TestFoldedManyToolResultsAllRender(t *testing.T) {
 	msgs = append(msgs, mustMsg(t, "user", "continue"))
 	body := p.buildBody(&ChatRequest{Messages: msgs}, &Tokens{PostmanSID: "sid", UserID: "u", WorkspaceID: "w", WorkspaceSubdomain: "sub"}, "test", 1)
 	query := body["input"].(map[string]interface{})["query"].(string)
-	if strings.Contains(query, "[truncated]") || strings.Contains(query, "[omitted:") {
-		t.Fatalf("many tool results must render in full without truncation markers")
+	// 20×2000=40k 超出上游 10000 rune 硬限（2026-12-03 恢复）：折叠不截断，
+	// 但出站 capUpstreamQuery 必须兜底压进限内并打上省略标记。
+	if len([]rune(query)) > MaxUpstreamQueryRunes-100 {
+		t.Fatalf("capped query must fit upstream limit: %d", len([]rune(query)))
+	}
+	if !strings.Contains(query, "middle context omitted") {
+		t.Fatalf("oversized history must carry cap marker")
 	}
 }
 
@@ -592,15 +601,16 @@ func TestFoldedReplayKeepsOriginalTaskUnderOversizedHistory(t *testing.T) {
 	if !strings.Contains(query, "[User (task)]") {
 		t.Fatalf("task should be rendered with its own label: %q...", query[:200])
 	}
-	// 上游 query 长度限制已消失（2026-11-27）：42K system 与 26K tool-tail 全量渲染。
+	// 上游 10000 rune 硬限已恢复（2026-12-03）：折叠产物经 capUpstreamQuery 兜底，
+	// 头部保 system 段头、尾部保最新任务与待处理 tool result。任务/标签必须存活。
 	if !strings.Contains(query, "SYS_HEAD") || !strings.Contains(query, "SYS_TAIL") {
-		t.Fatalf("folded system must keep head and tail")
+		t.Fatalf("folded system must keep head and tail after cap")
 	}
-	if !strings.Contains(query, strings.Repeat("s", 1000)) {
-		t.Fatalf("folded system must render in full (no upstream query limit)")
+	if n := len([]rune(query)); n > MaxUpstreamQueryRunes-100 {
+		t.Fatalf("capped replay query must fit upstream limit: %d", n)
 	}
-	if !strings.Contains(query, strings.Repeat("t", 2000)) {
-		t.Fatalf("oversized pending tool result must render in full (no upstream query limit)")
+	if !strings.Contains(query, "middle context omitted") {
+		t.Fatalf("oversized history must carry cap marker")
 	}
 	if !strings.Contains(query, "Tool Result id=toolu_2") {
 		t.Fatalf("pending tool result should still be labeled in replay query")
@@ -706,13 +716,14 @@ func TestFoldedReplayKeepsCurrentTaskInToolLoop(t *testing.T) {
 	msgs[5].ToolCallID = "call_1"
 	body := p.buildBody(&ChatRequest{Messages: msgs}, &Tokens{PostmanSID: "sid", UserID: "u", WorkspaceID: "w", WorkspaceSubdomain: "sub"}, "test", 1)
 	query := body["input"].(map[string]interface{})["query"].(string)
-	// 本轮问题必须存活。无 cap 后无中段省略区，全历史全量渲染。
+	// 本轮问题必须存活。cap 恢复（2026-12-03）后 query 被压进限内，中段省略；
+	// 但 cap 的尾部保留区必须保住本轮任务、待处理 tool result 与重放指令。
 	pos := strings.Index(query, "CURRENT_TASK")
 	if pos < 0 {
 		t.Fatalf("current task lost in folded replay: %q...", query[:200])
 	}
-	if strings.Contains(query, "middle context omitted") {
-		t.Fatalf("omission marker must be gone after removing the upstream query cap")
+	if n := len([]rune(query)); n > MaxUpstreamQueryRunes-100 {
+		t.Fatalf("capped replay query must fit upstream limit: %d", n)
 	}
 	// 旧问题允许被省略——本轮问题才是待处理 tool results 所回应的任务。
 	if !strings.Contains(query, "Tool Result id=call_1") {
